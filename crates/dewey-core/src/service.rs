@@ -120,6 +120,7 @@ impl<F: FileSystem> Dewey<F> {
                 .update_settings(s)
                 .map(|(r, ev)| (Response::Report(r), ev)),
             Request::ScanNow => self.scan().map(|(r, ev)| (Response::Report(r), ev)),
+            Request::Subscribe => Ok((Response::Ok, vec![])),
         };
         match result {
             Ok(pair) => pair,

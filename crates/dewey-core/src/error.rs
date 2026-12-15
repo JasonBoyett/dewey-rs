@@ -8,6 +8,8 @@ pub enum Error {
     Json(serde_json::Error),
     Io(std::io::Error),
     Invalid(String),
+    /// The daemon is unreachable, or answered with an error.
+    Daemon(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -19,6 +21,7 @@ impl fmt::Display for Error {
             Error::Json(e) => write!(f, "json error: {e}"),
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::Invalid(msg) => write!(f, "invalid: {msg}"),
+            Error::Daemon(msg) => write!(f, "daemon: {msg}"),
         }
     }
 }

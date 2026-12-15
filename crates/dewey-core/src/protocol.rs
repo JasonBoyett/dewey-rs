@@ -16,6 +16,8 @@ pub enum Request {
     GetSettings,
     UpdateSettings(Settings),
     ScanNow,
+    /// Keeps the connection open and streams every `Event` until it closes.
+    Subscribe,
 }
 
 /// Pushed by the daemon as the library changes.
