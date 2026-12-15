@@ -1,0 +1,8 @@
+[package]
+name = "dewey-dioxus"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+dewey-core = { path = "../dewey-core" }
+serde_json = "1.0.157"

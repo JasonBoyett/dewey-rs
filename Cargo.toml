@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dewey-core",
+    "crates/dewey-daemon",
+    "crates/dewey-dioxus",
+    "crates/dewey-gpui",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"

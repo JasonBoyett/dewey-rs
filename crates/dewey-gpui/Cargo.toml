@@ -1,0 +1,7 @@
+[package]
+name = "dewey-gpui"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+dewey-core = { path = "../dewey-core" }
