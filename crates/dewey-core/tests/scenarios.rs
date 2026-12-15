@@ -244,9 +244,12 @@ fn protocol_round_trip_over_handle() {
     assert!(matches!(resp, Response::Report(_)));
     assert!(events.iter().any(|e| matches!(e, Event::FileAdded(_))));
 
-    let (resp, _) = d.handle(Request::ListCategory { category: CategoryId(5) });
+    let (resp, _) = d.handle(Request::ListCategory { category: Some(CategoryId(5)), offset: 0, limit: 50 });
     match resp {
-        Response::Files(files) => assert!(files.iter().any(|f| f.name == "dewey")),
+        Response::Page(page) => {
+            assert_eq!(page.total, 2);
+            assert!(page.files.iter().any(|f| f.name == "dewey"));
+        }
         other => panic!("unexpected {other:?}"),
     }
 

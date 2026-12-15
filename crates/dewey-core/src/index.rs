@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::category::CategoryId;
 use crate::error::Result;
+use crate::protocol::Page;
 use crate::settings::Settings;
 use crate::types::{EntryKind, FileEntry, FileId};
 
@@ -52,6 +53,16 @@ impl Index {
     }
 
     fn from_conn(conn: Connection) -> Result<Self> {
+        use rusqlite::functions::FunctionFlags;
+        conn.create_scalar_function("file_type", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+            let kind = ctx.get_raw(1).as_str()?;
+            if kind != r#""File""# {
+                return Ok(String::from("Projects"));
+            }
+            let path = Path::new(ctx.get_raw(0).as_str()?);
+            Ok(path.extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase).unwrap_or_else(|| String::from("No extension")))
+        })?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
     }
@@ -117,6 +128,117 @@ impl Index {
         Ok(())
     }
 
+    /// Writes only the rows that changed: deletes `removed` ids and replaces the rows in
+    /// `upserts`. Rows being replaced are deleted first, so a rename that frees a name for
+    /// another row cannot collide with it.
+    pub fn apply(&mut self, removed: &[String], upserts: &[FileEntry]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut del_row = tx.prepare("DELETE FROM links WHERE id = ?1")?;
+            let mut del_fts = tx.prepare("DELETE FROM links_fts WHERE id = ?1")?;
+            let upsert_keys: Vec<String> = upserts.iter().map(|e| e.id.key()).collect();
+            for key in removed.iter().chain(upsert_keys.iter()) {
+                del_row.execute(params![key])?;
+                del_fts.execute(params![key])?;
+            }
+            let mut ins = tx.prepare(
+                "INSERT INTO links (id, volume_id, file_id, created, kind, original_path, link_path,
+                                    name, category, size, modified, is_cloud_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            let mut fts = tx.prepare("INSERT INTO links_fts (id, name) VALUES (?1, ?2)")?;
+            for e in upserts {
+                let key = e.id.key();
+                let kind = serde_json::to_string(&e.kind)?;
+                ins.execute(params![
+                    key,
+                    e.id.volume_id as i64,
+                    e.id.file_id.to_string(),
+                    e.id.created,
+                    kind,
+                    e.original_path.to_string_lossy(),
+                    e.link_path.to_string_lossy(),
+                    e.name,
+                    e.category.0,
+                    e.size as i64,
+                    e.modified,
+                    e.is_cloud_only as i64,
+                ])?;
+                fts.execute(params![key, e.name])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep the most common types within reach, independent of the current search or page.
+    pub fn file_types(&self, category: Option<CategoryId>) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_type(original_path, kind) AS ext FROM links
+             WHERE (?1 IS NULL OR category = ?1) GROUP BY ext ORDER BY count(*) DESC, ext",
+        )?;
+        let rows = stmt.query_map([category.map(|c| c.0)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn filtered_page(&self, category: Option<CategoryId>, types: &[String], query: &str,
+        offset: u64, limit: u64) -> Result<Page> {
+        let filter = if types.is_empty() { None } else { Some(serde_json::to_string(types)?) };
+        if !query.trim().is_empty() {
+            let hits = self.search_types(query, category, 200, filter.as_deref())?;
+            return Ok(Page {
+                total: hits.len() as u64,
+                files: hits.into_iter().skip(offset as usize).take(limit as usize).collect(),
+            });
+        }
+        let cat = category.map(|c| c.0);
+        let scope = "FROM links WHERE (?1 IS NULL OR category = ?1)
+                     AND (?2 IS NULL OR file_type(original_path, kind) IN (SELECT value FROM json_each(?2)))";
+        let total: i64 = self.conn.query_row(&format!("SELECT count(*) {scope}"),
+            params![cat, filter], |r| r.get(0))?;
+        let files = self.query(
+            &format!("SELECT {COLS} {scope} ORDER BY name, link_path LIMIT ?3 OFFSET ?4"),
+            &[&cat, &filter, &(limit as i64), &(offset as i64)],
+        )?;
+        Ok(Page { total: total as u64, files })
+    }
+
+    /// Number of rows, optionally within one category.
+    pub fn count(&self, category: Option<CategoryId>) -> Result<u64> {
+        let cat = category.map(|c| c.0);
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM links WHERE (?1 IS NULL OR category = ?1)",
+            params![cat],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// One page of a category (or of everything), ordered by name.
+    pub fn page(&self, category: Option<CategoryId>, offset: u64, limit: u64) -> Result<Vec<FileEntry>> {
+        let cat = category.map(|c| c.0);
+        self.query(
+            &format!(
+                "SELECT {COLS} FROM links WHERE (?1 IS NULL OR category = ?1)
+                 ORDER BY name, link_path LIMIT ?2 OFFSET ?3"
+            ),
+            &[&cat, &(limit as i64), &(offset as i64)],
+        )
+    }
+
+    /// True when `original` is a file the library has mapped. Previews are limited to these.
+    pub fn is_indexed(&self, original: &Path) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM links WHERE original_path = ?1 LIMIT 1",
+                [original.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn list(&self, category: Option<CategoryId>) -> Result<Vec<FileEntry>> {
         let cat = category.map(|c| c.0);
         self.query(
@@ -129,6 +251,10 @@ impl Index {
     /// trigram index (substring matches). Shorter queries scan the category. Either way the
     /// candidates are then ranked with a fuzzy subsequence score.
     pub fn search(&self, query: &str, category: Option<CategoryId>, limit: usize) -> Result<Vec<FileEntry>> {
+        self.search_types(query, category, limit, None)
+    }
+
+    fn search_types(&self, query: &str, category: Option<CategoryId>, limit: usize, filter: Option<&str>) -> Result<Vec<FileEntry>> {
         let q = query.trim();
         if q.is_empty() {
             let mut all = self.list(category)?;
@@ -141,14 +267,16 @@ impl Index {
             self.query(
                 &format!(
                     "SELECT {COLS_L} FROM links_fts JOIN links l ON l.id = links_fts.id
-                     WHERE links_fts MATCH ?1 AND (?2 IS NULL OR l.category = ?2) LIMIT 5000"
+                     WHERE links_fts MATCH ?1 AND (?2 IS NULL OR l.category = ?2)
+                     AND (?3 IS NULL OR file_type(l.original_path, l.kind) IN (SELECT value FROM json_each(?3))) LIMIT 5000"
                 ),
-                &[&phrase, &cat],
+                &[&phrase, &cat, &filter],
             )?
         } else {
             self.query(
-                &format!("SELECT {COLS} FROM links WHERE (?1 IS NULL OR category = ?1) LIMIT 50000"),
-                &[&cat],
+                &format!("SELECT {COLS} FROM links WHERE (?1 IS NULL OR category = ?1)
+                    AND (?2 IS NULL OR file_type(original_path, kind) IN (SELECT value FROM json_each(?2))) LIMIT 50000"),
+                &[&cat, &filter],
             )?
         };
         let mut scored: Vec<(i64, FileEntry)> = candidates

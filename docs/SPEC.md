@@ -62,9 +62,11 @@ A small daemon starts at login and keeps the library in sync. The UI is a separa
   - Rename within watched folders: update the row, recomputing its name prefix.
   - Delete: remove the row.
   - Create: categorise and add the new file. A move between watched folders arrives as a delete plus a create, which is handled naturally.
-  - Changes trigger a debounced rescan (2 seconds of quiet, capped at 30), so a burst of events is one scan.
+  - Changes are batched (2 seconds of quiet, capped at 30). Each batch rescans only the changed paths and writes only the rows that differ.
   - A file moved somewhere unwatched (an external drive, say) simply drops out of the library.
-- **Backstop scans:** a full scan on daemon startup and once a day, to catch missed events.
+  - After each batch the daemon pushes the changes to subscribed UIs, then a finished notice. The UI reloads its visible page then; it does not rebuild on every file event.
+- **Backstop scans:** a full scan on daemon startup and once a day, to catch missed events. Lost watcher events also trigger a full scan.
+- **Health check:** on a timer (default hourly, at least once a minute) the daemon stats every indexed row and refreshes entries that changed, went missing, or were replaced.
 - **Index:** a SQLite database (`rusqlite` with the bundled feature) recording each file's identity, its original path, its library path, category, size and modified time. The index is the library.
 - **Search:** an FTS5 trigram index narrows candidates, then a fuzzy matcher (such as `nucleo`) ranks only those results, so the full list never sits in memory.
 - **Local socket:** the UI talks to the daemon over a local socket using the `interprocess` crate (Unix sockets on macOS and Linux, named pipes on Windows). It carries search queries, settings changes, rescan requests and live update notifications.
@@ -100,7 +102,7 @@ Both UIs implement the same two areas: file viewing and settings. Feature parity
 
 - Categories: edit built-in extension lists, add and remove custom categories.
 - Excluded folders.
-- Backstop scan schedule (default daily) and a Rescan now button.
+- Backstop scan schedule (default daily), health check interval (default hourly), and a Rescan now button.
 - Daemon status, with a start-at-login toggle.
 
 **First-run setup** walks through the platform permission steps described above.

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+default-members = ["crates/dewey-dioxus", "crates/dewey-daemon"]
 members = [
     "crates/dewey-core",
     "crates/dewey-daemon",

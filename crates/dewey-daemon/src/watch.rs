@@ -1,7 +1,8 @@
-//! The OS file watcher. Events are filtered by `dewey_core::watch::is_relevant`, batched by a
-//! `Debouncer`, and each settled batch triggers a full scan. The scan reconciles links, so a
-//! rename, delete or create all come out right without per-event bookkeeping.
+//! The OS file watcher. Changed paths are collected and settled for a short quiet period, then
+//! handed to the daemon as one batch. A batch re-reads only those paths. A full scan runs only
+//! when the OS reports that it lost events, since then the changed paths are unknown.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -34,6 +35,8 @@ fn run(svc: Shared, rx: Receiver<WatchMsg>, tx: Sender<WatchMsg>) {
     // The watcher is held for its side effect: dropping it stops the OS watch.
     let (mut _watcher, mut pairs) = build(&svc, tx.clone());
     let mut pending = Debouncer::new(QUIET, MAX_WAIT);
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut lost_events = false;
     loop {
         let now = Instant::now();
         let timeout = pending
@@ -42,29 +45,51 @@ fn run(svc: Shared, rx: Receiver<WatchMsg>, tx: Sender<WatchMsg>) {
             .unwrap_or(IDLE);
         match rx.recv_timeout(timeout) {
             Ok(WatchMsg::Fs(Ok(event))) => {
-                if !matches!(event.kind, EventKind::Access(_)) {
+                if event.need_rescan() {
+                    lost_events = true;
+                    pending.touch(Instant::now());
+                } else if !matches!(event.kind, EventKind::Access(_)) {
                     let settings = svc.settings();
-                    let relevant = event
-                        .paths
-                        .iter()
-                        .any(|p| is_relevant(&rebase(p, &pairs), &settings));
-                    if relevant {
-                        pending.touch(Instant::now());
+                    for raw in &event.paths {
+                        let p = rebase(raw, &pairs);
+                        if is_relevant(&p, &settings) {
+                            paths.insert(p);
+                            pending.touch(Instant::now());
+                        }
                     }
                 }
             }
             Ok(WatchMsg::Fs(Err(e))) => eprintln!("watch error: {e}"),
             Ok(WatchMsg::Reconfigure) => {
                 (_watcher, pairs) = build(&svc, tx.clone());
+                // The roots changed, so the old paths are not trusted: rescan in full.
+                lost_events = true;
+                pending.touch(Instant::now());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if pending.is_due(Instant::now()) {
             pending.clear();
-            match svc.scan() {
-                Ok(r) => eprintln!("change scan: {} linked, {} errors", r.linked, r.errors.len()),
-                Err(e) => eprintln!("change scan failed: {e}"),
+            if lost_events {
+                lost_events = false;
+                paths.clear();
+                match svc.scan() {
+                    Ok(r) => eprintln!("full scan after lost events: {} linked", r.linked),
+                    Err(e) => eprintln!("full scan failed: {e}"),
+                }
+            } else {
+                let batch: Vec<PathBuf> = std::mem::take(&mut paths).into_iter().collect();
+                match svc.apply_paths(&batch) {
+                    Ok(r) => eprintln!(
+                        "{} changed paths: {} linked, {} added, {} removed",
+                        batch.len(),
+                        r.linked,
+                        r.created,
+                        r.removed
+                    ),
+                    Err(e) => eprintln!("change batch failed: {e}"),
+                }
             }
         }
     }

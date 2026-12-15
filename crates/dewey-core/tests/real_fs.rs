@@ -13,6 +13,30 @@ fn write(path: &Path, body: &str) {
 }
 
 #[test]
+fn key_files_require_keynote_package_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let key = home.join("selfsigned.key");
+    write(&key, "unrelated data");
+    write(&home.join("Slides.key/Index/Document.iwa"), "slides");
+    let deck = home.join("Talk.KEY");
+    let mut archive = zip::ZipWriter::new(fs::File::create(&deck).unwrap());
+    archive.start_file("Index/Document.iwa", zip::write::SimpleFileOptions::default()).unwrap();
+    drop(archive.finish().unwrap());
+    let settings = Settings::defaults(&home, &tmp.path().join("library"));
+    let mut d = Dewey::open(RealFs, Index::open_in_memory().unwrap(), settings).unwrap();
+    d.scan().unwrap();
+    assert!(!d.index().is_indexed(&key).unwrap());
+    assert!(d.index().is_indexed(&deck).unwrap());
+    assert!(d.index().is_indexed(&home.join("Slides.key")).unwrap());
+    write(&deck, "unrelated data");
+    d.apply_paths(&[deck.clone(), key.clone()]).unwrap();
+    assert!(!d.index().is_indexed(&deck).unwrap());
+    assert!(d.preview(&key).is_err());
+    assert_eq!(fs::read_to_string(key).unwrap(), "unrelated data");
+}
+
+#[test]
 fn real_scan_maps_originals_and_touches_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -72,4 +96,37 @@ fn real_scan_maps_originals_and_touches_nothing() {
         .iter()
         .all(|e| !e.original_path.ends_with("stray.js")));
     assert!(fs::symlink_metadata(home.join("app/src/main.rs")).is_ok());
+}
+
+#[test]
+fn preview_reads_mapped_text_and_refuses_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let lib = tmp.path().join("data").join(".dewey");
+    fs::create_dir_all(&home).unwrap();
+
+    write(&home.join("notes/todo.txt"), "buy milk\n");
+    write(&home.join("notes/big.txt"), &"x".repeat(20_000));
+    write(&home.join("notes/blob.png"), "a\0b");
+    write(&home.join("secret/outside.txt"), "not mapped");
+    // Only the notes folder is mapped by the scan below.
+    let mut settings = Settings::defaults(&home, &lib);
+    settings.scan_roots = vec![home.join("notes")];
+
+    let index = Index::open(&tmp.path().join("state/index.sqlite")).unwrap();
+    let mut d = Dewey::open(RealFs, index, settings).unwrap();
+    d.scan().unwrap();
+
+    let small = d.preview(&home.join("notes/todo.txt")).unwrap();
+    assert_eq!(small.text.as_deref(), Some("buy milk\n"));
+    assert!(!small.truncated);
+
+    let big = d.preview(&home.join("notes/big.txt")).unwrap();
+    assert!(big.truncated);
+    assert_eq!(big.text.unwrap().len(), 16 * 1024);
+
+    let binary = d.preview(&home.join("notes/blob.png")).unwrap();
+    assert_eq!(binary.text, None);
+
+    assert!(d.preview(&home.join("secret/outside.txt")).is_err());
 }

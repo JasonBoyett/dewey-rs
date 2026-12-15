@@ -1,0 +1,10 @@
+{
+  "name": "dewey-dioxus-tailwind",
+  "private": true,
+  "scripts": {
+    "build:css": "tailwindcss -i ./input.css -o ../assets/app.css --minify"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  }
+}

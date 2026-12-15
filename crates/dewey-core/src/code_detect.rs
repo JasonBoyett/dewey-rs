@@ -16,6 +16,11 @@ pub enum ProjectMarker {
     Other(String),
 }
 
+/// Whether `name` is a project marker, so a change to it can change its folder's kind.
+pub fn is_marker_name(name: &str) -> bool {
+    MARKERS.iter().any(|(m, _)| *m == name)
+}
+
 /// Marker file or folder names and the project kind they prove.
 const MARKERS: &[(&str, ProjectMarker)] = &[
     (".git", ProjectMarker::Git),

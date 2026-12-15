@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { margin: 0; font-family: system-ui, sans-serif; }
+.zoom-step { @apply rounded-md w-7 h-7 text-lg hover:bg-slate-100 hover:text-teal-800; }
+.type-pill { @apply rounded-full border px-3 py-1.5 text-xs font-semibold whitespace-nowrap; }
+.shelf { @apply flex items-center gap-3 text-left rounded-lg px-3 py-2.5; }
+.size-column, .date-column { @apply shrink-0 text-xs tabular-nums text-right; }
+.size-column { @apply w-20; }
+.date-column { @apply w-28; }
+@media (max-width: 760px) { .date-column { display: none; } }
+@media (max-width: 620px) {
+  .size-column { display: none; }
+  main { padding: 0 10px; }
+}
+.action { @apply rounded-md border border-slate-300 bg-white px-3 py-1 text-sm text-teal-800 hover:bg-teal-50; }
+.menu-item { @apply rounded-md px-3 py-2 text-left hover:bg-teal-100 hover:text-teal-950; }
+button:focus-visible { outline: 2px solid #0f766e; }
+@media (max-width: 1050px) {
+  .preview { @apply absolute inset-y-0 right-0 max-w-full shadow-lg; }
+  nav { max-width: 30vw; }
+}

@@ -109,6 +109,7 @@ mod tests {
             skip_hidden: true,
             categories: default_categories(),
             scan_interval_secs: 86_400,
+            health_check_secs: 3_600,
             library_root: PathBuf::from("/home/mom/.lib"),
             show_home_shortcut: false,
         }

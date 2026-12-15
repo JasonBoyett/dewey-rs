@@ -1,1 +1,3 @@
 /target
+.DS_Store
+crates/dewey-dioxus/tailwind/node_modules/

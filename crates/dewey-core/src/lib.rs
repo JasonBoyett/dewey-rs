@@ -32,7 +32,7 @@ pub use fs::{FileSystem, RealFs};
 pub use index::Index;
 pub use layout::LayoutStrategy;
 pub use paths::Locations;
-pub use protocol::{Event, Request, Response, ScanReport, ServerMessage};
+pub use protocol::{Event, FilePreview, HealthReport, Page, Request, Response, ScanReport, ServerMessage};
 pub use service::Dewey;
 pub use settings::Settings;
 pub use types::{EntryKind, FileEntry, FileId};

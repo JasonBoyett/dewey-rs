@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::category::{default_categories, Category};
 use crate::error::{Error, Result};
 
+/// Hourly by default. Settings saved before this field existed load with this value.
+pub fn default_health_check_secs() -> u64 {
+    60 * 60
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub scan_roots: Vec<PathBuf>,
@@ -14,7 +19,11 @@ pub struct Settings {
     /// Skip dot-folders and dot-files. Default on; the spec leaves this open.
     pub skip_hidden: bool,
     pub categories: Vec<Category>,
+    /// Full scan interval: the slow backstop for anything the watcher missed.
     pub scan_interval_secs: u64,
+    /// How often every indexed file is checked against the disk.
+    #[serde(default = "default_health_check_secs")]
+    pub health_check_secs: u64,
     pub library_root: PathBuf,
     pub show_home_shortcut: bool,
 }
@@ -35,6 +44,7 @@ impl Settings {
             skip_hidden: true,
             categories: default_categories(),
             scan_interval_secs: 24 * 60 * 60,
+            health_check_secs: default_health_check_secs(),
             library_root: library_root.to_path_buf(),
             show_home_shortcut: false,
         }

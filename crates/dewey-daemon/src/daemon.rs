@@ -2,11 +2,14 @@
 //! produces is published to the hub, so subscribers see scans and settings changes no matter
 //! which client triggered them.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dewey_core::error::Result;
-use dewey_core::{Dewey, Event, FileSystem, RealFs, Request, Response, ScanReport, Settings};
+use dewey_core::{
+    Dewey, Event, FileSystem, HealthReport, RealFs, Request, Response, ScanReport, Settings,
+};
 
 /// The daemon in production.
 pub type Shared = Arc<Daemon<RealFs>>;
@@ -64,6 +67,19 @@ impl<F: FileSystem> Daemon<F> {
 
     pub fn scan(&self) -> Result<ScanReport> {
         let (report, events) = lock(&self.dewey).scan()?;
+        self.hub.publish(&events);
+        Ok(report)
+    }
+
+    /// Re-reads only the given paths; the watcher's normal path.
+    pub fn apply_paths(&self, paths: &[PathBuf]) -> Result<ScanReport> {
+        let (report, events) = lock(&self.dewey).apply_paths(paths)?;
+        self.hub.publish(&events);
+        Ok(report)
+    }
+
+    pub fn health_check(&self) -> Result<HealthReport> {
+        let (report, events) = lock(&self.dewey).health_check()?;
         self.hub.publish(&events);
         Ok(report)
     }

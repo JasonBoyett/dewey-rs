@@ -76,6 +76,47 @@ pub fn scan(fs: &dyn FileSystem, cfg: &ScanConfig) -> ScanOutput {
     w.out
 }
 
+/// Scans only the given paths: a file is classified on its own, a folder is walked as a
+/// subtree. A path that no longer exists yields nothing, which is how deletions show up.
+/// This is what keeps incremental updates cheap; nothing outside `paths` is read.
+pub fn scan_paths(fs: &dyn FileSystem, cfg: &ScanConfig, paths: &[PathBuf]) -> ScanOutput {
+    let code = cfg
+        .categories
+        .iter()
+        .find(|c| c.name == "Code" && c.settings.enabled)
+        .map(|c| c.id);
+    let mut w = Walker {
+        fs,
+        cfg,
+        code,
+        out: ScanOutput::default(),
+    };
+    for path in paths {
+        match fs.metadata(path) {
+            Ok(m) if m.is_symlink => {}
+            Ok(m) if m.is_dir && is_key(path) => {
+                if let Some(name) = path.file_name() {
+                    w.file(&DirEntry { name: name.to_string_lossy().into_owned(), path: path.clone() }, &m);
+                }
+            }
+            Ok(m) if m.is_dir => {
+                let is_root = cfg.scan_roots.iter().any(|r| r == path);
+                w.walk(path, is_root);
+            }
+            Ok(m) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                w.file(&DirEntry { name, path: path.clone() }, &m);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => w.error(path, &e),
+        }
+    }
+    w.out
+}
+
 struct Walker<'a> {
     fs: &'a dyn FileSystem,
     cfg: &'a ScanConfig,
@@ -143,6 +184,10 @@ impl Walker<'_> {
                     continue;
                 }
                 if let Some(ext) = package_extension(&e.name) {
+                    if ext == "key" {
+                        self.file(&e, &m);
+                        continue;
+                    }
                     if SKIPPED_PACKAGE_EXTENSIONS.contains(&ext.as_str()) {
                         continue;
                     }
@@ -219,6 +264,9 @@ impl Walker<'_> {
             category_for_extension(&self.cfg.categories, &ext)
         };
         let Some(cat_id) = category else { return };
+        if !valid_document(self.fs, &e.path, m) {
+            return;
+        }
         let min = self
             .cfg
             .categories
@@ -245,6 +293,20 @@ impl Walker<'_> {
         self.out.errors.push(format!("{}: {}", path.display(), err));
         self.out.errored.push(path.to_path_buf());
     }
+}
+
+fn is_key(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("key"))
+}
+
+/// Require positive package evidence before exposing a possible private key to previews.
+pub(crate) fn valid_document(fs: &dyn FileSystem, path: &Path, meta: &FileMeta) -> bool {
+    if !is_key(path) { return true; }
+    if meta.is_cloud_only || meta.is_symlink { return false; }
+    if !meta.is_dir { return fs.keynote_archive(path); }
+    crate::fs::KEYNOTE_MARKERS.iter().any(|marker| {
+        fs.metadata(&path.join(marker)).is_ok_and(|m| !m.is_dir && !m.is_symlink)
+    })
 }
 
 /// The lowercase extension of a folder name, such as `pages` for `Report.pages`.

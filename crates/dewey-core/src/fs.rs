@@ -24,6 +24,10 @@ pub struct FileMeta {
 }
 
 pub trait FileSystem: Send + Sync {
+    /// A .key suffix alone is ambiguous. Check archive metadata without extracting files.
+    fn keynote_archive(&self, _path: &Path) -> bool {
+        false
+    }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
     /// Like `lstat`: describes the path itself and never follows a symlink.
     fn metadata(&self, path: &Path) -> io::Result<FileMeta>;
@@ -42,6 +46,21 @@ pub trait FileSystem: Send + Sync {
 pub struct RealFs;
 
 impl FileSystem for RealFs {
+    fn keynote_archive(&self, path: &Path) -> bool {
+        use std::io::{Read, Seek};
+        let Ok(meta) = path.symlink_metadata() else { return false };
+        if !meta.is_file() || cloud_only(&meta) {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else { return false };
+        let mut header = [0; 4];
+        if file.read_exact(&mut header).is_err() || header != *b"PK\x03\x04" || file.rewind().is_err() {
+            return false;
+        }
+        let Ok(archive) = zip::ZipArchive::new(file) else { return false };
+        KEYNOTE_MARKERS.iter().any(|name| archive.index_for_name(name).is_some())
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -84,6 +103,23 @@ impl FileSystem for RealFs {
     }
 }
 
+pub(crate) const KEYNOTE_MARKERS: &[&str] = &["Index/Document.iwa", "index.apxl", "index.apxl.gz"];
+
+fn cloud_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        meta.st_flags() & 0x40000000 != 0 // SF_DATALESS
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0 // offline or recall on access
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    { let _ = meta; false }
+}
+
 fn meta_from(path: &Path, m: &std::fs::Metadata) -> FileMeta {
     let modified = m.modified().map(system_time_secs).unwrap_or(0);
     let created = m
@@ -98,9 +134,7 @@ fn meta_from(path: &Path, m: &std::fs::Metadata) -> FileMeta {
         modified,
         is_dir: m.is_dir(),
         is_symlink: m.file_type().is_symlink(),
-        // TODO: macOS dataless flag and Windows recall attributes. Until then only
-        // `.icloud` stubs are detected, in the scanner.
-        is_cloud_only: false,
+        is_cloud_only: cloud_only(m),
     }
 }
 

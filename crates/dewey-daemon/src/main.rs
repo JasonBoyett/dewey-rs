@@ -31,7 +31,16 @@ fn main() -> ExitCode {
     };
     let result = match args.first().map(String::as_str) {
         Some("scan") => scan_once(&loc),
-        Some("serve") => serve(&loc),
+        Some("serve") => {
+            if args.iter().any(|arg| arg == "--while-stdin-open") {
+                // The packaged UI owns the write end. EOF also handles a crashed UI.
+                std::thread::spawn(|| {
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                    std::process::exit(0);
+                });
+            }
+            serve(&loc)
+        }
         Some("uninstall") => uninstall(&loc, args.iter().any(|a| a == "--keep-settings")),
         _ => {
             eprintln!("usage: dewey-daemon <scan | serve | uninstall [--keep-settings]>");
@@ -96,6 +105,17 @@ fn serve(loc: &Locations) -> Result<()> {
     if let Some(dir) = loc.socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Hold this lock through startup and serving so concurrent launches cannot
+    // both scan the same index and replace each other's socket.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(loc.socket.with_extension("lock"))?;
+    lock.try_lock()?;
+    if std::os::unix::net::UnixStream::connect(&loc.socket).is_ok() {
+        return Err("Dewey daemon is already running".into());
+    }
     let daemon = Arc::new(Daemon::new(open_service(loc)?));
 
     match daemon.scan() {
@@ -111,6 +131,22 @@ fn serve(loc: &Locations) -> Result<()> {
             match daemon.scan() {
                 Ok(r) => eprintln!("backstop scan: {} linked, {} errors", r.linked, r.errors.len()),
                 Err(e) => eprintln!("backstop scan failed: {e}"),
+            }
+        });
+    }
+
+    {
+        // Cheap periodic check: stats every indexed file and repairs the map where it drifted.
+        let daemon = daemon.clone();
+        let every = Duration::from_secs(daemon.settings().health_check_secs.max(60));
+        thread::spawn(move || loop {
+            thread::sleep(every);
+            match daemon.health_check() {
+                Ok(r) => eprintln!(
+                    "health check: {} checked, {} updated, {} missing, {} replaced, {} errors",
+                    r.checked, r.updated, r.missing, r.replaced, r.errors.len()
+                ),
+                Err(e) => eprintln!("health check failed: {e}"),
             }
         });
     }

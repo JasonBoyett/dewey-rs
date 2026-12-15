@@ -44,6 +44,8 @@ struct State {
     nodes: BTreeMap<PathBuf, Node>,
     denied: Vec<PathBuf>,
     writes: Vec<Write>,
+    /// Every directory read, in order, so tests can prove what a scan touched.
+    reads: Vec<PathBuf>,
     next_ino: u128,
 }
 
@@ -104,6 +106,43 @@ impl MockFs {
     /// Test helper: the writes recorded so far, in order.
     pub fn writes(&self) -> Vec<Write> {
         self.lock().writes.clone()
+    }
+
+    /// Test helper: creates a file at runtime, with a new identity, as if it were just saved.
+    pub fn add_file(&self, path: impl AsRef<Path>) {
+        self.add(path.as_ref(), Kind::File, DEFAULT_FILE_SIZE);
+    }
+
+    /// Test helper: creates a folder at runtime.
+    pub fn add_dir(&self, path: impl AsRef<Path>) {
+        self.add(path.as_ref(), Kind::Dir, 0);
+    }
+
+    /// Test helper: the directories read so far.
+    pub fn read_dirs(&self) -> Vec<PathBuf> {
+        self.lock().reads.clone()
+    }
+
+    /// Test helper: clears the record of reads and writes.
+    pub fn reset_log(&self) {
+        let mut st = self.lock();
+        st.reads.clear();
+        st.writes.clear();
+    }
+
+    fn add(&self, path: &Path, kind: Kind, size: u64) {
+        let mut st = self.lock();
+        for anc in path.ancestors().skip(1) {
+            if anc.parent().is_none() {
+                break;
+            }
+            if !st.nodes.contains_key(anc) {
+                let node = st.alloc(Kind::Dir, 0, false);
+                st.nodes.insert(anc.to_path_buf(), node);
+            }
+        }
+        let node = st.alloc(kind, size, false);
+        st.nodes.insert(path.to_path_buf(), node);
     }
 
     /// Test helper: marks a path as permission-denied from now on.
@@ -262,7 +301,8 @@ impl MockFsBuilder {
 
 impl FileSystem for MockFs {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-        let st = self.lock();
+        let mut st = self.lock();
+        st.reads.push(path.to_path_buf());
         if st.is_denied(path) {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }

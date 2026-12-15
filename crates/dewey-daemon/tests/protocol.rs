@@ -19,14 +19,18 @@ struct Harness {
 }
 
 fn start() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
     let fs = MockFs::builder()
         .home("/home/mom")
         .library_root("/data/dewey")
         .file("Downloads/resume.pdf")
         .file("Documents/Work/resume.pdf")
         .build();
+    start_with(fs)
+}
+
+fn start_with(fs: MockFs) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
     let index = Index::open_in_memory().unwrap();
     let defaults = Settings::defaults(Path::new("/home/mom"), Path::new("/data/dewey"));
     let daemon = Arc::new(Daemon::new(Dewey::open(fs, index, defaults).unwrap()));
@@ -35,6 +39,32 @@ fn start() -> Harness {
         let _ = server::serve(listener, daemon, None);
     });
     Harness { client: DaemonClient::new(socket), _dir: dir }
+}
+
+#[test]
+fn file_types_filter_before_pagination_and_search() {
+    let h = start_with(MockFs::builder()
+        .home("/home/mom")
+        .library_root("/data/dewey")
+        .file("Documents/budget.PDF")
+        .file("Documents/budget.txt")
+        .file("Documents/notes.pdf")
+        .file("Documents/budget.png")
+        .build());
+    h.client.scan_now().unwrap();
+    let docs = Some(CategoryId(1));
+    assert_eq!(h.client.file_types(docs).unwrap(), ["PDF", "TXT"]);
+    let pdf = [String::from("PDF")];
+    let page = h.client.filtered_page(docs, &pdf, "", 1, 1).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.files[0].name, "notes.pdf");
+    let both = [String::from("PDF"), String::from("TXT")];
+    for query in ["bu", "budget"] {
+        assert_eq!(h.client.filtered_page(None, &pdf, query, 0, 10).unwrap().total, 1);
+        assert_eq!(h.client.filtered_page(None, &both, query, 0, 10).unwrap().total, 2);
+        assert_eq!(h.client.filtered_page(None, &[], query, 0, 10).unwrap().total, 3);
+    }
+    assert_eq!(h.client.filtered_page(None, &[], "", 0, 10).unwrap().total, 4);
 }
 
 #[test]
@@ -98,6 +128,22 @@ fn subscribers_receive_events_from_scans_triggered_by_any_client() {
     }
     assert_eq!(added, 2);
     assert!(finished);
+}
+
+#[test]
+fn pages_and_health_checks_work_over_the_socket() {
+    let h = start();
+    h.client.scan_now().unwrap();
+
+    let page = h.client.list_page(Some(CategoryId(1)), 0, 1).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.files.len(), 1);
+    let everything = h.client.list_page(None, 0, 50).unwrap();
+    assert_eq!(everything.total, 2);
+
+    let report = h.client.health_check().unwrap();
+    assert_eq!(report.checked, 2);
+    assert_eq!(report.missing + report.replaced, 0);
 }
 
 #[test]

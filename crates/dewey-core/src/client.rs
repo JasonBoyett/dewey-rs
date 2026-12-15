@@ -9,19 +9,32 @@ use std::sync::mpsc::{self, Receiver};
 
 use crate::category::{Category, CategoryId};
 use crate::error::{Error, Result};
-use crate::protocol::{Event, Request, Response, ScanReport, ServerMessage};
+use crate::protocol::{Event, FilePreview, HealthReport, Page, Request, Response, ScanReport, ServerMessage};
 use crate::settings::Settings;
 use crate::types::FileEntry;
 
 /// Everything a UI can ask of the library.
 pub trait Library: Send + Sync {
+    fn file_types(&self, category: Option<CategoryId>) -> Result<Vec<String>>;
+    fn filtered_page(&self, category: Option<CategoryId>, types: &[String], query: &str,
+        offset: u64, limit: u64) -> Result<Page>;
     /// Ranked name search, optionally within one category. Empty query lists everything.
     fn search(&self, query: &str, category: Option<CategoryId>) -> Result<Vec<FileEntry>>;
-    fn list_category(&self, category: CategoryId) -> Result<Vec<FileEntry>>;
+    /// One page of a category, or of everything when `category` is None, plus the total.
+    fn list_page(&self, category: Option<CategoryId>, offset: u64, limit: u64) -> Result<Page>;
+    /// Every entry of a category. Fine for tests; UIs should page with `list_page`.
+    fn list_category(&self, category: CategoryId) -> Result<Vec<FileEntry>> {
+        Ok(self.list_page(Some(category), 0, u64::MAX)?.files)
+    }
     fn settings(&self) -> Result<Settings>;
     /// Saves settings and relinks straight away. Returns what changed.
     fn update_settings(&self, settings: Settings) -> Result<ScanReport>;
     fn scan_now(&self) -> Result<ScanReport>;
+    /// Stats every indexed file and repairs the map where it has drifted.
+    fn health_check(&self) -> Result<HealthReport>;
+
+    /// The start of a mapped file's contents.
+    fn preview(&self, path: &Path) -> Result<FilePreview>;
     /// A live stream of library changes. The channel closes when the daemon goes away, and the
     /// UI should subscribe again after reconnecting.
     fn subscribe(&self) -> Result<Receiver<Event>>;
@@ -71,6 +84,23 @@ fn unexpected(what: &str, got: Response) -> Error {
 }
 
 impl Library for DaemonClient {
+    fn file_types(&self, category: Option<CategoryId>) -> Result<Vec<String>> {
+        match self.request(Request::FileTypes { category })? {
+            Response::FileTypes(types) => Ok(types),
+            other => Err(unexpected("file types", other)),
+        }
+    }
+
+    fn filtered_page(&self, category: Option<CategoryId>, types: &[String], query: &str,
+        offset: u64, limit: u64) -> Result<Page> {
+        match self.request(Request::FilteredPage {
+            category, types: types.to_vec(), query: query.to_owned(), offset, limit,
+        })? {
+            Response::Page(page) => Ok(page),
+            other => Err(unexpected("a filtered page", other)),
+        }
+    }
+
     fn search(&self, query: &str, category: Option<CategoryId>) -> Result<Vec<FileEntry>> {
         match self.request(Request::Search { query: query.to_string(), category })? {
             Response::Files(f) => Ok(f),
@@ -78,10 +108,10 @@ impl Library for DaemonClient {
         }
     }
 
-    fn list_category(&self, category: CategoryId) -> Result<Vec<FileEntry>> {
-        match self.request(Request::ListCategory { category })? {
-            Response::Files(f) => Ok(f),
-            other => Err(unexpected("files", other)),
+    fn list_page(&self, category: Option<CategoryId>, offset: u64, limit: u64) -> Result<Page> {
+        match self.request(Request::ListCategory { category, offset, limit })? {
+            Response::Page(p) => Ok(p),
+            other => Err(unexpected("a page", other)),
         }
     }
 
@@ -103,6 +133,20 @@ impl Library for DaemonClient {
         match self.request(Request::ScanNow)? {
             Response::Report(r) => Ok(r),
             other => Err(unexpected("a report", other)),
+        }
+    }
+
+    fn health_check(&self) -> Result<HealthReport> {
+        match self.request(Request::HealthCheck)? {
+            Response::Health(h) => Ok(h),
+            other => Err(unexpected("a health report", other)),
+        }
+    }
+
+    fn preview(&self, path: &Path) -> Result<FilePreview> {
+        match self.request(Request::Preview { path: path.to_path_buf() })? {
+            Response::Preview(p) => Ok(p),
+            other => Err(unexpected("a preview", other)),
         }
     }
 
