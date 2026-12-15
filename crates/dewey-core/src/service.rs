@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::fs::FileSystem;
 use crate::index::Index;
 use crate::library::{self, Change};
@@ -56,43 +56,31 @@ impl<F: FileSystem> Dewey<F> {
         }
 
         let planned = library::plan(&self.settings.library_root, &self.settings.categories, &entries);
-        let rec = library::reconcile(&self.fs, &self.settings.library_root, &old, &planned);
+        let changes = library::diff(&old, &planned);
+        self.index.replace_all(&planned)?;
 
-        let failed: HashSet<String> = rec.failed.iter().map(|id| id.key()).collect();
-        let kept: Vec<FileEntry> = planned
-            .into_iter()
-            .filter(|e| !failed.contains(&e.id.key()))
-            .collect();
-        self.index.replace_all(&kept)?;
-
-        let mut events: Vec<Event> = rec.changes.iter().map(to_event).collect();
+        let created = changes.iter().filter(|c| matches!(c, Change::Added(_))).count() as u64;
+        let removed = changes.iter().filter(|c| matches!(c, Change::Removed(_))).count() as u64;
+        let mut events: Vec<Event> = changes.iter().map(to_event).collect();
         events.push(Event::ScanProgress {
             scanned: out.scanned,
-            linked: kept.len() as u64,
+            linked: planned.len() as u64,
         });
         events.push(Event::ScanFinished);
 
-        let mut errors = out.errors;
-        errors.extend(rec.errors);
         let report = ScanReport {
             scanned: out.scanned,
-            linked: kept.len() as u64,
-            created: rec.created,
-            removed: rec.removed,
-            errors,
+            linked: planned.len() as u64,
+            created,
+            removed,
+            errors: out.errors,
         };
         Ok((report, events))
     }
 
-    /// Saves new settings and reconciles straight away, so a layout change takes effect now.
-    /// Changing the library root is refused for now: old links would be left behind.
+    /// Saves new settings and rebuilds the map straight away, so a layout change takes effect now.
     pub fn update_settings(&mut self, s: Settings) -> Result<(ScanReport, Vec<Event>)> {
         s.validate()?;
-        if s.library_root != self.settings.library_root {
-            return Err(Error::Invalid(
-                "changing the library root is not supported yet".into(),
-            ));
-        }
         self.index.save_settings(&s)?;
         self.settings = s;
         self.scan()

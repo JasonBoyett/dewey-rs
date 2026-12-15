@@ -4,11 +4,11 @@ Dec 15, 2026 @Jason Boyett
 
 ## Overview
 
-Dewey is a native desktop file organiser written in Rust that never moves files. It finds the files people scatter around their home folder and symlinks them into one tidy library, sorted by category, which they browse through Dewey's own UI.
+Dewey is a native desktop file organiser written in Rust that never moves, links or otherwise touches files. It finds the files people scatter around their home folder and builds a map of them in its own index, sorted into one tidy library by category, which people browse through Dewey's own UI.
 
 - **Native binaries only.** Both UIs ship as native desktop apps for macOS, Windows and Linux. There is no web or WASM target.
 - **Two UIs, one core.** The same app is built twice, once in Dioxus (Dioxus Native) and once in GPUI, to compare the frameworks. Each UI is its own crate over a shared core.
-- **Hands off the originals.** Dewey only creates, updates and removes symlinks in its own library. It never moves, renames or deletes a user's file.
+- **Hands off the originals.** Dewey writes only to its own SQLite index. It never moves, renames, links to or deletes a user's file, so the library is a view that can be rebuilt at any time.
 - **Light footprint.** The always-on part is a small daemon. Memory use should stay low, which is why the index lives in SQLite rather than in memory.
 
 ## Platforms and permissions
@@ -31,11 +31,12 @@ The library is a hidden `.dewey` folder in the platform data directory (XDG data
 - **Custom categories:** users can create their own in settings, each defined by a list of file extensions (for example, 3D Models for `.stl` and `.obj`).
 - **Grouped by category, not file type.** PDFs and Word files sit side by side in Documents; JPEG, PNG and WebP sit together in Images.
 - **Name clashes:** when two files share a name, prefix each link with its source folder name, such as `Work - resume.pdf`. If the folder names also clash, add more of the path until the names are unique.
-- **Optional visible shortcut:** a setting to place a visible shortcut to the library in the home folder for people who prefer their file manager.
+- **The library is a map.** Each file gets a row in the index with its category and its place in the library view (a virtual path, such as `Documents/D/Downloads - resume.pdf`). Nothing is created on disk. Open and Reveal act on the original file.
+- **No visible shortcut.** The earlier idea of a shortcut in the home folder is dropped, since there is no library folder on disk to point at.
 
 ## Scanning, categorization and code detection
 
-A scan walks the home folder recursively, skips excluded paths, assigns each matching file to a category by extension, and creates or updates its symlink.
+A scan walks the home folder recursively, skips excluded paths, assigns each matching file to a category by extension, and updates its row in the index. Scans are diffs: unchanged files produce no events and no writes.
 
 **Default extensions**
 
@@ -58,12 +59,13 @@ A scan walks the home folder recursively, skips excluded paths, assigns each mat
 A small daemon starts at login and keeps the library in sync. The UI is a separate app that opens on demand.
 
 - **File events:** watch the root folders recursively with the `notify` crate (FSEvents, ReadDirectoryChangesW, inotify), never one watch per linked file.
-  - Rename within watched folders: update the link in place, recomputing its name prefix.
-  - Delete: remove the link.
-  - Create: categorise and link the new file. A move between watched folders arrives as a delete plus a create, which is handled naturally.
+  - Rename within watched folders: update the row, recomputing its name prefix.
+  - Delete: remove the row.
+  - Create: categorise and add the new file. A move between watched folders arrives as a delete plus a create, which is handled naturally.
+  - Changes trigger a debounced rescan (2 seconds of quiet, capped at 30), so a burst of events is one scan.
   - A file moved somewhere unwatched (an external drive, say) simply drops out of the library.
-- **Backstop scans:** a full scan on daemon startup and once a day, to catch missed events and clean up broken links.
-- **Index:** a SQLite database (`rusqlite` with the bundled feature) recording each link, its source path, category, size and modified time.
+- **Backstop scans:** a full scan on daemon startup and once a day, to catch missed events.
+- **Index:** a SQLite database (`rusqlite` with the bundled feature) recording each file's identity, its original path, its library path, category, size and modified time. The index is the library.
 - **Search:** an FTS5 trigram index narrows candidates, then a fuzzy matcher (such as `nucleo`) ranks only those results, so the full list never sits in memory.
 - **Local socket:** the UI talks to the daemon over a local socket using the `interprocess` crate (Unix sockets on macOS and Linux, named pipes on Windows). It carries search queries, settings changes, rescan requests and live update notifications.
 - **Login start:** launchd agent on macOS, a Run key or scheduled task on Windows, a systemd user unit or XDG autostart entry on Linux.
@@ -73,7 +75,7 @@ A small daemon starts at login and keeps the library in sync. The UI is a separa
 - macOS and Linux: device and inode number, plus creation (birth) time.
 - Windows: volume serial and file ID, plus creation time.
 - Pairing the ID with creation time guards against the OS reusing an ID after a file is deleted.
-- When a scan finds a broken link, it looks up the stored identity to find where the file went before removing the link.
+- When a file's original path disappears, the scan matches the stored identity against new files to tell a move from a delete.
 
 **Cloud placeholders.** Reading metadata never triggers a download, so scanning is safe for files offloaded to iCloud (Optimise Mac Storage) or OneDrive (Files On-Demand). Each file record carries an `is_cloud_only` field, set from metadata during the walk and refreshed on file events.
 
@@ -99,7 +101,6 @@ Both UIs implement the same two areas: file viewing and settings. Feature parity
 - Categories: edit built-in extension lists, add and remove custom categories.
 - Excluded folders.
 - Backstop scan schedule (default daily) and a Rescan now button.
-- Visible library shortcut on or off.
 - Daemon status, with a start-at-login toggle.
 
 **First-run setup** walks through the platform permission steps described above.
@@ -110,7 +111,7 @@ One Cargo workspace with four crates. All logic lives in the core so the two UIs
 
 | Crate | Kind | Responsibility |
 | --- | --- | --- |
-| `dewey-core` | library | Categories, scanner, code detection, link naming, symlink handling per platform, SQLite index and search, socket protocol types, settings |
+| `dewey-core` | library | Categories, scanner, code detection, link naming, the library map, SQLite index and search, the `Library` interface for UIs, socket protocol types, settings |
 | `dewey-daemon` | binary | Runs at login; file watching, scheduled scans, serves the local socket |
 | `dewey-dioxus` | binary | Dioxus Native desktop UI, talks to the daemon over the socket |
 | `dewey-gpui` | binary | GPUI desktop UI, talks to the daemon over the socket |
@@ -218,12 +219,12 @@ pub enum Event {
 ```
 
 - Category folders on disk use the category's display name. Renaming a category renames its one folder; file rows keep pointing at the same `CategoryId`.
-- Changing a category's `LayoutStrategy` rebuilds only that category's links, straight away when the daemon receives the settings update rather than waiting for the next scan. The UI shows progress via `ScanProgress` events.
+- Changing a category's `LayoutStrategy` remaps that category straight away when the daemon receives the settings update, rather than waiting for the next scan. The UI shows progress via `ScanProgress` events.
 - Suggested defaults: Images and Video use `ByYear`, Documents use `Alphabetical`, Music and Code use `Flat`.
 
 ## Testing strategy
 
-All file system access in `dewey-core` goes through injected traits, so the scanner, code detection, link naming, layouts and index can be tested against an in-memory file system with no disk access.
+All file system access in `dewey-core` goes through injected traits, so the scanner, code detection, link naming, layouts and index can be tested against an in-memory file system with no disk access. The core only reads the file system; the one write path left is removing symlinks made by older versions.
 
 ```rust
 /// Everything the core reads from or writes to disk.
@@ -231,7 +232,7 @@ pub trait FileSystem: Send + Sync {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
     fn metadata(&self, path: &Path) -> io::Result<FileMeta>;   // size, times, FileId, is_cloud_only, is_dir
     fn read_link(&self, path: &Path) -> io::Result<PathBuf>;
-    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()>;
+    /// Only for removing symlinks left by older versions. Never creates one.
     fn remove_link(&self, link: &Path) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
@@ -249,7 +250,7 @@ pub trait Clock: Send + Sync {
 ```
 
 - **Production:** `RealFs` (with per-platform code for file IDs, cloud flags and Windows symlink rights), `NotifyEvents`, `SystemClock`.
-- **Tests:** `MockFs`, an in-memory tree that tracks files, folders, symlinks, file IDs, times and cloud flags, and records every write so tests can assert exactly what Dewey changed. Also `MockEvents`, which tests push events into by hand, and `FixedClock`.
+- **Tests:** `MockFs`, an in-memory tree that tracks files, folders, symlinks, file IDs, times and cloud flags, and records every write so tests can assert that Dewey changed nothing. Also `MockEvents`, which tests push events into by hand, and `FixedClock`.
 - **Permission errors:** `MockFs` can mark any path as permission-denied, to test that Dewey skips it and carries on.
 - **The core never touches the original files.** `MockFs` panics on any write outside the library root, which turns that rule into a test.
 
@@ -270,9 +271,9 @@ let fs = MockFs::builder()
 
 **Test layers**
 
-1. **Unit tests** in `dewey-core` against `MockFs`: categorisation, code detection confidence, clash naming, every `LayoutStrategy`, broken-link recovery by `FileId`, rename and move events, cloud-only handling.
+1. **Unit tests** in `dewey-core` against `MockFs`: categorisation, code detection confidence, clash naming, every `LayoutStrategy`, recovery by `FileId`, rename and move events, cloud-only handling, package folders.
 2. **Named scenario fixtures** reused across tests, such as a messy home folder modelled on a real poor-file-hygiene user, a developer home full of repos, and a mostly cloud-offloaded Mac.
-3. **Integration tests** with `RealFs` in a temporary directory (`tempfile`), run in a GitHub Actions matrix on hosted macOS, Windows and Linux runners (free for a public repo, no Docker or local VMs needed), to check real symlinks, file IDs and watcher events. Windows CI runs with Developer Mode enabled.
+3. **Integration tests** with `RealFs` in a temporary directory (`tempfile`), run in a GitHub Actions matrix on hosted macOS, Windows and Linux runners (free for a public repo, no Docker or local VMs needed), to check real file IDs, the map and watcher events, and that nothing is written. Windows CI runs with Developer Mode enabled.
 4. **Daemon protocol tests:** spin up the daemon over `MockFs` and drive it through the socket with `Request` messages, asserting the `Event` stream.
 
 The UI crates are kept thin enough that they need little more than smoke tests.
@@ -284,7 +285,7 @@ GitHub Actions runs two separate jobs on every pull request, each as a matrix ov
 | Job | What it does | Catches |
 | --- | --- | --- |
 | Full build | `cargo build --release --workspace` for every crate, both UIs included, plus `cargo clippy` | Platform-specific compile errors, such as `cfg(windows)` code that never builds on a Mac |
-| Tests | Unit, scenario, integration and daemon protocol tests | Runtime differences: real symlinks, file IDs, watcher events, Windows symlink rights |
+| Tests | Unit, scenario, integration and daemon protocol tests | Runtime differences: file IDs, watcher events, the index on each platform |
 
 The two jobs are kept apart so a compile failure on one platform is visible at a glance, separate from test failures.
 
@@ -299,8 +300,8 @@ The agent pushes its branch, opens a pull request into `dev`, reads any failure 
 
 ## Safety rules
 
-- **Never follow a link when deleting.** Cleanup and layout rebuilds remove only the link itself (`remove_link`), never its target. No recursive delete is ever run on a path inside the library, since a linked code folder would take a real project with it. On Windows, directory symlinks are removed with the directory-link call, not a recursive delete.
-- **No loops.** The scanner never follows symlinks or junctions, and always skips the library root and anything inside it.
+- **Dewey writes only to its index.** Layout changes and rescans rewrite rows, never files. The only file system writes are removals of symlinks left by older versions, which remove the link itself and never its target, and never run a recursive delete.
+- **No loops.** The scanner never follows symlinks or junctions.
 - **Originals are read-only to Dewey.** Enforced in tests by `MockFs`, which fails on any write outside the library root.
 
 ## Install and uninstall
@@ -308,7 +309,7 @@ The agent pushes its branch, opens a pull request into `dev`, reads any failure 
 The uninstall logic lives in Dewey itself as a `dewey-daemon uninstall` command, so every platform cleans up the same way. It:
 
 1. Stops the daemon and removes its login item (launchd agent, Windows Run key or scheduled task, systemd user unit or autostart entry).
-2. Deletes the library folder, removing links only, never their targets, plus the optional home shortcut.
+2. Removes any symlinks left by older versions, never their targets, and the empty folders they sat in.
 3. Deletes the index and thumbnail cache, and asks whether to keep settings.
 
 | Platform | Package | How uninstall is reached |
@@ -333,10 +334,10 @@ The Uninstall Dewey button in settings exists on every platform.
 
 ## Future ideas
 
-**Mobile Dewey (iOS and Android).** A slimmed-down app built on the same index rather than on symlinks.
+**Mobile Dewey (iOS and Android).** A slimmed-down app built on the same index.
 
 - The user grants access to folders such as Downloads once through the system folder picker. Dewey keeps a persistent bookmark (a security-scoped bookmark on iOS, a persisted Storage Access Framework URI on Android), which covers every subfolder.
 - Photos and videos need their own permission (the Photos library on iOS, MediaStore on Android).
 - No always-on daemon. Dewey scans when opened and occasionally through background tasks.
-- No symlinks. Dewey presents its own categorised, searchable catalogue in-app.
+- Dewey presents its own categorised, searchable catalogue in-app, as the desktop apps do.
 - Caveat: files in iCloud Drive or other cloud folders may be placeholders that are not downloaded locally.

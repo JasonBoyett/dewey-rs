@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use dewey_core::{Dewey, Index, RealFs, Settings};
+use dewey_core::{Dewey, Event, Index, RealFs, Settings};
 
 fn write(path: &Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -13,7 +13,7 @@ fn write(path: &Path, body: &str) {
 }
 
 #[test]
-fn real_scan_links_and_leaves_originals_alone() {
+fn real_scan_maps_originals_and_touches_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let lib = tmp.path().join("data").join(".dewey");
@@ -34,31 +34,42 @@ fn real_scan_links_and_leaves_originals_alone() {
     let (report, _) = d.scan().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
-    // Links point at the originals.
-    let docs = lib.join("Documents");
-    let downloads_link = fs::read_link(docs.join("D/Downloads - resume.pdf")).unwrap();
-    assert_eq!(downloads_link, home.join("Downloads/resume.pdf"));
-    assert_eq!(fs::read_dir(lib.join("Images")).unwrap().count(), 1, "cat.jpg is linked under a year folder");
-    assert_eq!(fs::read_link(lib.join("Code/app")).unwrap(), home.join("app"));
-    assert_eq!(fs::read_link(lib.join("Code/stray.js")).unwrap(), home.join("Downloads/stray.js"));
+    // The map points each library path at its original.
+    let entries = d.index().entries().unwrap();
+    let find = |suffix: &str| {
+        entries
+            .iter()
+            .find(|e| e.link_path.to_string_lossy().ends_with(suffix))
+            .unwrap_or_else(|| panic!("no entry ending in {suffix}"))
+            .original_path
+            .clone()
+    };
+    assert_eq!(find("Documents/D/Downloads - resume.pdf"), home.join("Downloads/resume.pdf"));
+    assert_eq!(find("Code/app"), home.join("app"));
+    assert_eq!(find("Code/stray.js"), home.join("Downloads/stray.js"));
+    assert_eq!(report.linked as usize, entries.len());
 
-    // The hidden folder was skipped: no link anywhere in the library points into it.
-    for link in dewey_core::library::list_links(&RealFs, &lib) {
-        assert!(!fs::read_link(&link).unwrap().starts_with(home.join(".hidden")));
-    }
+    // Hidden folders are skipped.
+    assert!(entries.iter().all(|e| !e.original_path.starts_with(home.join(".hidden"))));
 
-    // Originals are untouched and still regular files.
+    // Nothing was written: the library folder was never created, and originals are unchanged.
+    assert!(!lib.exists(), "the library is a map now, not a folder");
     assert_eq!(fs::read_to_string(home.join("Downloads/resume.pdf")).unwrap(), "pdf one");
     assert!(!fs::symlink_metadata(home.join("Downloads/resume.pdf")).unwrap().file_type().is_symlink());
 
     // A second scan changes nothing.
-    let before = fs::read_link(docs.join("D/Downloads - resume.pdf")).unwrap();
-    d.scan().unwrap();
-    assert_eq!(fs::read_link(docs.join("D/Downloads - resume.pdf")).unwrap(), before);
+    let (again, events) = d.scan().unwrap();
+    assert_eq!((again.created, again.removed), (0, 0));
+    assert!(!events.iter().any(|e| matches!(e, Event::FileAdded(_) | Event::FileRemoved(_))));
 
-    // Deleting the original removes its link, and the original's folder is untouched.
+    // Deleting the original removes it from the map and leaves everything else alone.
     fs::remove_file(home.join("Downloads/stray.js")).unwrap();
     d.scan().unwrap();
-    assert!(fs::symlink_metadata(lib.join("Code/stray.js")).is_err());
+    assert!(d
+        .index()
+        .entries()
+        .unwrap()
+        .iter()
+        .all(|e| !e.original_path.ends_with("stray.js")));
     assert!(fs::symlink_metadata(home.join("app/src/main.rs")).is_ok());
 }

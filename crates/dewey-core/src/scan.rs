@@ -9,6 +9,23 @@ use crate::fs::{DirEntry, FileMeta, FileSystem};
 use crate::settings::Settings;
 use crate::types::{EntryKind, FileEntry};
 
+/// macOS and other package folders whose contents belong to the app that owns them. They are
+/// skipped entirely: linking their internals would flood the library with caches and sidecars.
+pub const SKIPPED_PACKAGE_EXTENSIONS: &[&str] = &[
+    "photoslibrary",
+    "photolibrary",
+    "app",
+    "bundle",
+    "framework",
+    "band",
+    "logicx",
+    "fcpbundle",
+    "imovielibrary",
+    "musiclibrary",
+    "lrdata",
+    "xcarchive",
+];
+
 /// Everything the scanner needs, owned so a scan can run without borrowing the service.
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
@@ -125,6 +142,27 @@ impl Walker<'_> {
                 if self.cfg.skip_hidden && is_hidden(&e.name) {
                     continue;
                 }
+                if let Some(ext) = package_extension(&e.name) {
+                    if SKIPPED_PACKAGE_EXTENSIONS.contains(&ext.as_str()) {
+                        continue;
+                    }
+                    // A document package such as .pages is one document, linked as a unit.
+                    if let Some(cat) = category_for_extension(&self.cfg.categories, &ext) {
+                        self.out.scanned += 1;
+                        self.out.entries.push(FileEntry {
+                            id: m.id.clone(),
+                            kind: EntryKind::File,
+                            original_path: e.path.clone(),
+                            link_path: PathBuf::new(),
+                            name: e.name.clone(),
+                            category: cat,
+                            size: m.size,
+                            modified: m.modified,
+                            is_cloud_only: m.is_cloud_only,
+                        });
+                        continue;
+                    }
+                }
                 self.walk(&e.path, false);
             } else if !(self.cfg.skip_hidden && is_hidden(&e.name)) {
                 self.file(&e, &m);
@@ -207,6 +245,15 @@ impl Walker<'_> {
         self.out.errors.push(format!("{}: {}", path.display(), err));
         self.out.errored.push(path.to_path_buf());
     }
+}
+
+/// The lowercase extension of a folder name, such as `pages` for `Report.pages`.
+fn package_extension(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
 }
 
 fn is_hidden(name: &str) -> bool {

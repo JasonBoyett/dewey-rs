@@ -1,9 +1,10 @@
-//! End-to-end scenarios against the in-memory file system.
+//! End-to-end scenarios against the in-memory file system. The library is a map in the index,
+//! so these tests assert on index rows: library path -> original path.
 
 use std::path::{Path, PathBuf};
 
-use dewey_core::mock_fs::{MockFs, Write};
-use dewey_core::{Dewey, Event, Index, LayoutStrategy, Request, Response, Settings};
+use dewey_core::mock_fs::MockFs;
+use dewey_core::{CategoryId, Dewey, Event, Index, LayoutStrategy, Request, Response, Settings};
 
 const HOME: &str = "/home/mom";
 const LIB: &str = "/data/dewey";
@@ -38,39 +39,66 @@ fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The original a library path maps to, if the map has that path.
+fn mapped(d: &Dewey<MockFs>, library_path: &str) -> Option<PathBuf> {
+    d.index()
+        .entries()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.link_path == p(library_path))
+        .map(|e| e.original_path)
+}
+
+fn library_paths(d: &Dewey<MockFs>) -> Vec<String> {
+    d.index()
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.link_path.to_string_lossy().into_owned())
+        .collect()
+}
+
 #[test]
-fn messy_home_is_linked_by_category() {
+fn messy_home_is_mapped_by_category() {
     let mut d = dewey(messy_home());
     let (report, events) = d.scan().unwrap();
     assert!(report.errors.iter().any(|e| e.contains("Vault")), "denied folder reported");
     assert!(matches!(events.last(), Some(Event::ScanFinished)));
 
-    let fs = d.fs();
     // Name clash: both resumes are prefixed with their source folder, then bucketed by letter.
     assert_eq!(
-        fs.link_target(p(&format!("{LIB}/Documents/D/Downloads - resume.pdf"))),
+        mapped(&d, &format!("{LIB}/Documents/D/Downloads - resume.pdf")),
         Some(p(&format!("{HOME}/Downloads/resume.pdf")))
     );
     assert_eq!(
-        fs.link_target(p(&format!("{LIB}/Documents/W/Work - resume.pdf"))),
+        mapped(&d, &format!("{LIB}/Documents/W/Work - resume.pdf")),
         Some(p(&format!("{HOME}/Documents/Work/resume.pdf")))
     );
     // Images are grouped by creation year.
     assert_eq!(
-        fs.link_target(p(&format!("{LIB}/Images/2024/IMG_2041.HEIC"))),
+        mapped(&d, &format!("{LIB}/Images/2024/IMG_2041.HEIC")),
         Some(p(&format!("{HOME}/Desktop/IMG_2041.HEIC")))
     );
-    // The project is linked whole, and its inner files are not linked one by one.
+    // The project is one entry, and its inner files are not entries of their own.
     assert_eq!(
-        fs.link_target(p(&format!("{LIB}/Code/dewey"))),
+        mapped(&d, &format!("{LIB}/Code/dewey")),
         Some(p(&format!("{HOME}/projects/dewey")))
     );
-    assert!(!fs.is_link(p(&format!("{LIB}/Code/main.rs"))));
-    // A lone loose source file is a stray, linked into Code on its own.
+    assert!(library_paths(&d).iter().all(|l| !l.ends_with("main.rs")));
+    // A lone loose source file is a stray, mapped into Code on its own.
     assert_eq!(
-        fs.link_target(p(&format!("{LIB}/Code/stray.js"))),
+        mapped(&d, &format!("{LIB}/Code/stray.js")),
         Some(p(&format!("{HOME}/Downloads/stray.js")))
     );
+}
+
+#[test]
+fn a_scan_writes_nothing_to_disk() {
+    // The mock panics on any write outside the library, and the map needs no writes at all.
+    let mut d = dewey(messy_home());
+    d.scan().unwrap();
+    assert!(d.fs().writes().is_empty(), "the map is in the index, not on disk");
+    assert!(d.fs().all_links().is_empty());
 }
 
 #[test]
@@ -83,108 +111,127 @@ fn cloud_only_files_are_indexed_with_flag() {
 }
 
 #[test]
-fn originals_are_never_written_and_rescan_is_a_no_op() {
-    // MockFs panics on any write outside the library, so a clean run proves originals are untouched.
+fn rescan_of_unchanged_files_emits_no_changes() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    let after_first = d.fs().writes().len();
-    assert!(after_first > 0);
-    d.scan().unwrap();
-    assert_eq!(d.fs().writes().len(), after_first, "second scan must change nothing on disk");
+    let (report, events) = d.scan().unwrap();
+    assert_eq!((report.created, report.removed), (0, 0));
+    assert!(!events.iter().any(|e| matches!(e, Event::FileAdded(_) | Event::FileRemoved(_))));
 }
 
 #[test]
-fn deleted_file_loses_its_link() {
+fn deleted_file_leaves_the_map() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    let link = p(&format!("{LIB}/Code/stray.js"));
-    assert!(d.fs().is_link(&link));
+    let path = format!("{LIB}/Code/stray.js");
+    assert!(mapped(&d, &path).is_some());
     d.fs().delete(format!("{HOME}/Downloads/stray.js"));
     let (_, events) = d.scan().unwrap();
-    assert!(!d.fs().is_link(&link));
+    assert!(mapped(&d, &path).is_none());
     assert!(events.iter().any(|e| matches!(e, Event::FileRemoved(_))));
 }
 
 #[test]
-fn moved_file_within_watched_folders_keeps_its_identity() {
+fn moved_file_within_watched_folders_keeps_its_place() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    let old_link = p(&format!("{LIB}/Images/2024/IMG_2041.HEIC"));
+    let place = format!("{LIB}/Images/2024/IMG_2041.HEIC");
     d.fs().move_to(format!("{HOME}/Desktop/IMG_2041.HEIC"), format!("{HOME}/Documents/IMG_2041.HEIC"));
     let (_, events) = d.scan().unwrap();
-    // Same name and creation year, so the link stays put and only its source changes.
-    assert_eq!(
-        d.fs().link_target(&old_link),
-        Some(p(&format!("{HOME}/Documents/IMG_2041.HEIC")))
-    );
+    // Same name and creation year, so the place stays put and only the original moved.
+    assert_eq!(mapped(&d, &place), Some(p(&format!("{HOME}/Documents/IMG_2041.HEIC"))));
     assert!(events.iter().any(|e| matches!(e, Event::FileMoved { .. })));
 }
 
 #[test]
-fn renamed_file_relinks_under_new_name() {
+fn renamed_file_is_mapped_under_its_new_name() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
     d.fs().move_to(format!("{HOME}/Downloads/resume.pdf"), format!("{HOME}/Downloads/CV.pdf"));
     d.scan().unwrap();
-    assert!(!d.fs().is_link(p(&format!("{LIB}/Documents/D/Downloads - resume.pdf"))));
+    assert!(mapped(&d, &format!("{LIB}/Documents/D/Downloads - resume.pdf")).is_none());
     // With the clash gone, both files get plain names.
     assert_eq!(
-        d.fs().link_target(p(&format!("{LIB}/Documents/C/CV.pdf"))),
+        mapped(&d, &format!("{LIB}/Documents/C/CV.pdf")),
         Some(p(&format!("{HOME}/Downloads/CV.pdf")))
     );
 }
 
 #[test]
-fn unreadable_folder_keeps_its_existing_links() {
+fn unreadable_folder_keeps_its_existing_entries() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    let link = p(&format!("{LIB}/Documents/W/Work - resume.pdf"));
-    assert!(d.fs().is_link(&link));
+    let place = format!("{LIB}/Documents/W/Work - resume.pdf");
+    assert!(mapped(&d, &place).is_some());
     d.fs().deny(format!("{HOME}/Documents/Work"));
     d.scan().unwrap();
-    assert!(d.fs().is_link(&link), "a permission error must not unlink files");
+    assert!(mapped(&d, &place).is_some(), "a permission error must not drop entries");
 }
 
 #[test]
-fn changing_a_layout_relinks_straight_away() {
+fn changing_a_layout_remaps_straight_away() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
     let mut s = d.settings().clone();
     let docs = s.categories.iter_mut().find(|c| c.name == "Documents").unwrap();
     docs.settings.layout = LayoutStrategy::Flat;
     d.update_settings(s).unwrap();
-    assert!(!d.fs().is_link(p(&format!("{LIB}/Documents/D/Downloads - resume.pdf"))));
-    assert!(d.fs().is_link(p(&format!("{LIB}/Documents/Downloads - resume.pdf"))));
+    assert!(mapped(&d, &format!("{LIB}/Documents/D/Downloads - resume.pdf")).is_none());
+    assert!(mapped(&d, &format!("{LIB}/Documents/Downloads - resume.pdf")).is_some());
 }
 
 #[test]
-fn disabling_a_category_removes_its_links() {
+fn disabling_a_category_removes_its_entries() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
     let mut s = d.settings().clone();
     s.categories.iter_mut().find(|c| c.name == "Images").unwrap().settings.enabled = false;
     d.update_settings(s).unwrap();
-    assert!(d.fs().all_links().iter().all(|l| !l.starts_with(format!("{LIB}/Images"))));
+    assert!(library_paths(&d).iter().all(|l| !l.starts_with(&format!("{LIB}/Images"))));
 }
 
 #[test]
-fn excluded_folder_is_unlinked() {
+fn excluded_folder_leaves_the_map() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
     let mut s = d.settings().clone();
     s.exclusions.push(p(&format!("{HOME}/Downloads")));
     d.update_settings(s).unwrap();
-    assert!(!d.fs().is_link(p(&format!("{LIB}/Code/stray.js"))));
+    assert!(mapped(&d, &format!("{LIB}/Code/stray.js")).is_none());
+}
+
+#[test]
+fn package_folders_are_skipped_or_mapped_as_units() {
+    let fs = MockFs::builder()
+        .home(HOME)
+        .library_root(LIB)
+        .dir("Pictures/Photos Library.photoslibrary")
+        .file("Pictures/Photos Library.photoslibrary/database/cache/44cf5ca2.txt")
+        .file("Pictures/Photos Library.photoslibrary/originals/IMG_1.jpg")
+        .dir("Docs/Report.pages")
+        .file("Docs/Report.pages/Index.xml")
+        .file("Docs/notes.txt")
+        .build();
+    let mut d = dewey(fs);
+    d.scan().unwrap();
+    let all = library_paths(&d);
+    // The Photos library is skipped entirely, so nothing from inside it is mapped.
+    assert!(all.iter().all(|l| !l.contains("cache") && !l.contains("IMG_1")));
+    // The Pages document is one entry, not its XML internals.
+    assert_eq!(
+        mapped(&d, &format!("{LIB}/Documents/R/Report.pages")),
+        Some(p(&format!("{HOME}/Docs/Report.pages")))
+    );
+    assert!(all.iter().all(|l| !l.contains("Index.xml")));
+    assert!(mapped(&d, &format!("{LIB}/Documents/N/notes.txt")).is_some());
 }
 
 #[test]
 fn search_ranks_and_scopes() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    let resumes = d.search("resume", None).unwrap();
-    assert_eq!(resumes.len(), 2);
-    let images = d.search("resume", Some(dewey_core::CategoryId(2))).unwrap();
-    assert!(images.is_empty());
+    assert_eq!(d.search("resume", None).unwrap().len(), 2);
+    assert!(d.search("resume", Some(CategoryId(2))).unwrap().is_empty());
     // Short queries take the fuzzy path over the category.
     let fuzzy = d.search("ta", None).unwrap();
     assert!(fuzzy.iter().any(|e| e.name == "taxes-2023.pdf"));
@@ -197,7 +244,7 @@ fn protocol_round_trip_over_handle() {
     assert!(matches!(resp, Response::Report(_)));
     assert!(events.iter().any(|e| matches!(e, Event::FileAdded(_))));
 
-    let (resp, _) = d.handle(Request::ListCategory { category: dewey_core::CategoryId(5) });
+    let (resp, _) = d.handle(Request::ListCategory { category: CategoryId(5) });
     match resp {
         Response::Files(files) => assert!(files.iter().any(|f| f.name == "dewey")),
         other => panic!("unexpected {other:?}"),
@@ -213,22 +260,12 @@ fn protocol_round_trip_over_handle() {
 }
 
 #[test]
-fn library_root_cannot_change() {
-    let mut d = dewey(messy_home());
-    let mut s = d.settings().clone();
-    s.library_root = p("/elsewhere/lib");
-    assert!(d.update_settings(s).is_err());
-}
-
-#[test]
-fn write_targets_stay_inside_library() {
+fn changing_the_library_root_remaps_the_view() {
     let mut d = dewey(messy_home());
     d.scan().unwrap();
-    for w in d.fs().writes() {
-        let path = match &w {
-            Write::Symlink { link, .. } => link,
-            Write::RemoveLink(p) | Write::RemoveDir(p) | Write::CreateDir(p) => p,
-        };
-        assert!(path.starts_with(LIB), "{}", path.display());
-    }
+    let mut s = d.settings().clone();
+    s.library_root = p("/elsewhere/lib");
+    d.update_settings(s).unwrap();
+    assert!(mapped(&d, "/elsewhere/lib/Code/stray.js").is_some());
+    assert!(mapped(&d, &format!("{LIB}/Code/stray.js")).is_none());
 }

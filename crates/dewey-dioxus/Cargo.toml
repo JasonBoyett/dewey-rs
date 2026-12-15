@@ -4,5 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-dewey-core = { path = "../dewey-core" }
+dewey-core = { version = "0.1.0", path = "../dewey-core" }
+dioxus-native = { version = "=0.8.0-alpha.4", features = ["prelude"] }
+futures = "0.3.34"
 serde_json = "1.0.157"
